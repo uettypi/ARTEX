@@ -80,6 +80,7 @@ import type {
   SSTask,
   Stats,
   Task,
+  TaskAgentLLMProfileIDs,
   TaskArchive,
   TaskArchivePage,
   TaskAssetMutation,
@@ -253,6 +254,7 @@ export const api = {
     description: string;
     goal: string;
     llmProfileIds?: number[];
+    agentLLMProfileIDs?: TaskAgentLLMProfileIDs;
     sourceTaskIds?: string[];
     companyIds?: number[];
     timeoutSeconds?: number;
@@ -267,6 +269,7 @@ export const api = {
       description: input.description,
       goal: input.goal,
       llm_profile_ids: input.llmProfileIds ?? [],
+      agent_llm_profile_ids: input.agentLLMProfileIDs ?? {},
       source_task_ids: input.sourceTaskIds ?? [],
       company_ids: input.companyIds ?? [],
       timeout_seconds: input.timeoutSeconds ?? 0,
@@ -310,6 +313,10 @@ export const api = {
     }>(`/tasks/${id}/llm`, {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
+    }),
+  updateTaskAgentLLMProfiles: (id: string, agentLLMProfileIDs: TaskAgentLLMProfileIDs) =>
+    put<{ agent_llm_profile_ids: TaskAgentLLMProfileIDs; reopened_intents: number; reopen_error?: string }>(`/tasks/${id}/agent-llm`, {
+      agent_llm_profile_ids: agentLLMProfileIDs,
     }),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>

@@ -47,6 +47,7 @@ import { toast } from "sonner";
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
+import { TaskAgentLLMProfiles } from "@/components/task-agent-llm-profiles";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskTemplateControls } from "@/components/task-template-controls";
 import {
@@ -129,6 +130,7 @@ import type {
   DeleteTaskResult,
   LLMProfile,
   Task,
+  TaskAgentLLMProfileIDs,
   TaskArchive,
   TaskArchiveState,
   TaskCategory,
@@ -3082,6 +3084,7 @@ function CreateTaskSheet({
   const [sourceTaskIDs, setSourceTaskIDs] = React.useState<string[]>([]);
   const [companyIDs, setCompanyIDs] = React.useState<number[]>([]);
   const [llmProfileIDs, setLLMProfileIDs] = React.useState<string[]>([]);
+  const [agentLLMProfileIDs, setAgentLLMProfileIDs] = React.useState<TaskAgentLLMProfileIDs>({});
   const [creating, setCreating] = React.useState(false);
   const [timeoutMin, setTimeoutMin] = React.useState(""); // 任务级超时(分钟);空/0 = 不限时
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner 心跳(分钟);默认10,下限10(与后端一致)
@@ -3148,6 +3151,7 @@ function CreateTaskSheet({
         description: description.trim(),
         goal: goal.trim(),
         llmProfileIds: llmProfileIDs.map(Number),
+        agentLLMProfileIDs,
         sourceTaskIds: sourceTaskIDs,
         companyIds: companyIDs,
         timeoutSeconds: timeoutSec,
@@ -3167,6 +3171,7 @@ function CreateTaskSheet({
       setSourceTaskIDs([]);
       setCompanyIDs([]);
       setLLMProfileIDs([]);
+      setAgentLLMProfileIDs({});
       setTimeoutMin("");
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
@@ -3327,7 +3332,19 @@ function CreateTaskSheet({
                 inputId="llm-profiles"
                 portalContainer={sheetContentRef}
               />
-              <FieldDescription>按列表顺序故障转移；第一项为当前配置，仅在明确额度不足时切换下一项。</FieldDescription>
+              <FieldDescription>未单独指定模型的 Agent 按此列表顺序故障转移；仅在明确额度不足时切换下一项。</FieldDescription>
+            </Field>
+            <Field>
+              <FieldLabel>各 Agent 模型（可选）</FieldLabel>
+              <TaskAgentLLMProfiles
+                profiles={profiles}
+                value={agentLLMProfileIDs}
+                onValueChange={setAgentLLMProfileIDs}
+                idPrefix="create-task-agent-llm"
+              />
+              <FieldDescription>
+                任务内单独指定的模型优先于该 Agent 的全局绑定和任务配置链；未指定的 Agent 沿用原有配置。
+              </FieldDescription>
             </Field>
 
             {/* 高级参数默认折叠:超时/心跳/首个意图,展开才占空间,常用路径保持清爽。 */}

@@ -5,10 +5,11 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, SlidersHorizontalIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { TaskAgentLLMProfiles } from "@/components/task-agent-llm-profiles";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import {
@@ -37,7 +38,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import type { LLMProfile, Task } from "@/lib/types";
+import type { LLMProfile, Task, TaskAgentLLMProfileIDs } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
@@ -195,6 +196,75 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           <Button type="button" size="sm" onClick={save} disabled={saving}>
             {saving && <Spinner data-icon="inline-start" />}
             {saveLabel}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function TaskAgentLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: LLMProfile[]; onUpdated: () => void }) {
+  const [open, setOpen] = React.useState(false);
+  const [draft, setDraft] = React.useState<TaskAgentLLMProfileIDs>(() => task.agent_llm_profile_ids ?? {});
+  const [saving, setSaving] = React.useState(false);
+  const overrideCount = Object.keys(task.agent_llm_profile_ids ?? {}).length;
+  const terminal = ["done", "failed", "timeout"].includes(task.status);
+
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next);
+    if (next) setDraft({ ...(task.agent_llm_profile_ids ?? {}) });
+  };
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const result = await api.updateTaskAgentLLMProfiles(task.id, draft);
+      if (result.reopen_error) {
+        toast.warning(`各 Agent 模型已保存，但恢复额度阻塞意图失败：${result.reopen_error}`);
+      } else if (result.reopened_intents > 0) {
+        toast.success(`各 Agent 模型已更新，并恢复 ${result.reopened_intents} 条额度阻塞意图`);
+      } else {
+        toast.success("各 Agent 模型已更新");
+      }
+      setOpen(false);
+      onUpdated();
+    } catch (error) {
+      toast.error("更新失败：" + (error as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <Button size="sm" variant="outline" aria-label="设置任务各 Agent 模型" title="设置任务各 Agent 模型">
+          <SlidersHorizontalIcon data-icon="inline-start" />
+          <span className="hidden lg:inline">Agent 模型</span>
+          {overrideCount > 0 && <span className="text-muted-foreground text-xs">{overrideCount}</span>}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-[min(30rem,calc(100vw-2rem))] gap-4 p-4">
+        <PopoverHeader>
+          <PopoverTitle>各 Agent 模型</PopoverTitle>
+          <PopoverDescription>
+            {terminal ? "任务已结束，修改仅影响后续主 Agent 对话。" : "单独指定的模型优先于全局 Agent 绑定和任务配置链，从下一次对应 Agent 调用开始生效。"}
+          </PopoverDescription>
+        </PopoverHeader>
+        <TaskAgentLLMProfiles
+          profiles={profiles}
+          value={draft}
+          onValueChange={setDraft}
+          disabled={saving}
+          idPrefix="task-agent-llm"
+        />
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)} disabled={saving}>
+            关闭
+          </Button>
+          <Button type="button" size="sm" onClick={save} disabled={saving}>
+            {saving && <Spinner data-icon="inline-start" />}
+            {saving ? "保存中" : "保存"}
           </Button>
         </div>
       </PopoverContent>
@@ -366,6 +436,7 @@ function TaskDetailInner() {
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          <TaskAgentLLMControl task={task} profiles={profiles} onUpdated={load} />
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           {canArchive ? (
             <AlertDialog>

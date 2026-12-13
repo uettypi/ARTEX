@@ -3,6 +3,8 @@
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
+export type TaskAgentKey = "mainagent" | "planner" | "worker" | "goals";
+export type TaskAgentLLMProfileIDs = Partial<Record<TaskAgentKey, number>>;
 
 export interface Task {
   id: string;
@@ -32,6 +34,7 @@ export interface Task {
   tokens?: TokenTotal; // whole-task token consumption
   llm_profile_id?: number; // LLM profile used; absent = default profile
   llm_profile_ids?: number[]; // ordered task-level failover chain
+  agent_llm_profile_ids?: TaskAgentLLMProfileIDs; // per-role task model overrides
   active_llm_profile_id?: number; // profile used by the next LLM call
   llm_failover_state?: "default" | "ready" | "chain_exhausted" | string;
   llm_failover_reason?: string;
@@ -680,7 +683,7 @@ export interface TaskLLMResolution {
   name: string;
   format: string;
   model: string;
-  source: "task_chain" | "agent_binding" | "global_profile" | "environment" | "global";
+  source: "task_agent" | "task_chain" | "agent_binding" | "global_profile" | "environment" | "global";
   available: boolean;
   reason?: string;
 }
@@ -689,6 +692,7 @@ export interface TaskLLMResolutions {
   mainagent: TaskLLMResolution;
   planner: TaskLLMResolution;
   worker: TaskLLMResolution;
+  goals?: TaskLLMResolution;
 }
 
 // ---- Agent triggers (P3 调度，仅自定义 agent) ----

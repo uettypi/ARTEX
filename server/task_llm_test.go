@@ -598,6 +598,33 @@ func TestTaskRuntimeAvailableUnboundRoleFollowsChainThenGlobal(t *testing.T) {
 	}
 }
 
+func TestTaskRuntimeAvailableRoleOverrideSurvivesExhaustedChain(t *testing.T) {
+	t.Parallel()
+	const overrideID int64 = 17
+	provider := &scriptedLLMProvider{}
+	s := &Server{
+		m:     &Manager{},
+		llmOn: true, llmProv: provider,
+		provByProfile: map[int64]*provEntry{
+			overrideID: {prov: provider, cfg: agent.Config{Model: "worker-model"}},
+		},
+	}
+	task := &Task{ID: "7"}
+	chainID := int64(11)
+	task.setLLMState(&chainID, nil, []int64{chainID}, 1, "chain_exhausted", "quota exhausted")
+	task.setAgentLLMProfiles(map[string]int64{"worker": overrideID}, 1)
+	if !s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("a worker override must remain usable when the task chain is exhausted")
+	}
+	if s.taskRuntimeAvailable(task, "worker", "planner") {
+		t.Fatal("a planner without an override must remain blocked by the exhausted chain")
+	}
+	task.setAgentLLMProfiles(nil, 2)
+	if s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("clearing the override must restore the exhausted-chain hard stop")
+	}
+}
+
 func TestAuthoritativeTaskResolverDoesNotFallBackWhenChainUnavailable(t *testing.T) {
 	t.Parallel()
 	e := &Engine{}
@@ -711,5 +738,115 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	state := task.llmStateSnapshot()
 	if len(state.ProfileIDs) != 0 || state.FailoverState != "default" {
 		t.Fatalf("task did not return to fallback state: %+v", state)
+	}
+}
+
+func TestTaskAgentLLMOverridesRouteEachRoleIndependently(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) - skipping", err)
+	}
+	defer m.Close()
+
+	stamp := time.Now().UnixNano()
+	profile := func(label string, windowK int, apiKey string) int64 {
+		t.Helper()
+		id, err := m.pg.SaveProfile(&db.LLMProfile{
+			Name: fmt.Sprintf("task-role-%s-%d", label, stamp), Format: "openai",
+			Model: label + "-model", APIKey: apiKey, ContextWindowK: windowK,
+			Streaming: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	chainID := profile("chain", 64, "test-key")
+	boundID := profile("bound", 96, "test-key")
+	workerID := profile("worker", 128, "test-key")
+	mainID := profile("main", 256, "test-key")
+	invalidID := profile("invalid", 512, "")
+	profileIDs := []int64{chainID, boundID, workerID, mainID, invalidID}
+	var previousBinding *int64
+	if workerAgent, err := m.pg.GetAgentByKey("worker"); err != nil {
+		t.Fatal(err)
+	} else if workerAgent != nil {
+		previousBinding = cloneInt64Ptr(workerAgent.LLMProfileID)
+	}
+	defer func() {
+		_ = m.pg.SetAgentLLMProfile("worker", previousBinding)
+		for _, id := range profileIDs {
+			_ = m.pg.DeleteProfile(id)
+		}
+	}()
+	if err := m.pg.SetAgentLLMProfile("worker", &boundID); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := m.CreateTaskWithOptions("per-role models", "check independent routing", db.TaskCreateOptions{
+		LLMProfileIDs:      []int64{chainID},
+		AgentLLMProfileIDs: map[string]int64{"worker": workerID, "mainagent": mainID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	s := &Server{m: m, provByProfile: map[int64]*provEntry{}}
+	if !s.taskRuntimeAvailable(task, "worker", "mainagent", "planner", "goals") {
+		t.Fatal("all roles with valid overrides or task-chain fallback must be runnable")
+	}
+	for _, tt := range []struct {
+		role   string
+		model  string
+		window int
+	}{
+		{"worker", "worker-model", 128000},
+		{"mainagent", "main-model", 256000},
+		{"planner", "chain-model", 64000},
+		{"goals", "chain-model", 64000},
+	} {
+		runtime := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: tt.role}
+		selected, err := runtime.current()
+		if err != nil || selected.provider == nil {
+			t.Fatalf("%s provider selection: %v", tt.role, err)
+		}
+		cfg, ok := runtime.activeCfg()
+		if !ok || cfg.Model != tt.model {
+			t.Errorf("%s active model=%q, want %q", tt.role, cfg.Model, tt.model)
+		}
+		if got := runtime.CompactionWindow(); got != tt.window {
+			t.Errorf("%s context window=%d, want %d", tt.role, got, tt.window)
+		}
+		if tt.role == "worker" || tt.role == "mainagent" {
+			if selected.profileID != 0 {
+				t.Errorf("%s override must not advance the task chain on quota failure", tt.role)
+			}
+		}
+	}
+
+	taskID, err := parseTaskID(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.ReplaceTaskAgentLLMProfiles(taskID, map[string]int64{"worker": invalidID}); err != nil {
+		t.Fatal(err)
+	}
+	pt, err := m.pg.GetTask(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.syncTaskLLMState(pt)
+	if s.taskRuntimeAvailable(task, "worker") {
+		t.Fatal("an invalid explicit worker override must not fall through to its Agent binding")
+	}
+	if !s.taskRuntimeAvailable(task, "planner") {
+		t.Fatal("an invalid worker override must not affect the planner")
+	}
+	worker := &taskLLMRuntime{s: s, taskID: task.ID, agentKey: "worker"}
+	if _, err := worker.current(); err == nil {
+		t.Fatal("invalid explicit worker override must fail provider selection")
+	}
+	if _, ok := worker.activeCfg(); ok {
+		t.Fatal("invalid explicit worker override must not return the bound config")
 	}
 }

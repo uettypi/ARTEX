@@ -102,9 +102,10 @@ type taskLLMStreamHooks struct {
 }
 
 // current resolves the provider this role runs on, by precedence:
-// Agent 绑定 → 任务 LLM 配置链 → 全局/环境配置。
-// 绑定优先于任务链：某个角色被显式指定了模型，就一直跑在那个模型上；绑定不存在或
-// 构建失败时才降级到任务链，任务链为空时再降级到全局配置。
+// task role override → Agent binding → task LLM chain → global/environment.
+// An explicit task override is exclusive: an invalid profile must not silently
+// send this role's work to a different model. Agent bindings retain their
+// existing fall-through behavior when their profiles cannot be built.
 // 返回的 profile id 只有走任务链时才非零 —— streamTaskLLM 以此判断额度错误是否
 // 应该推进任务的故障转移状态（绑定/全局路径不改任务链状态，沿用既有语义）。
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
@@ -121,33 +122,53 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	}
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
+	sel, _, err := r.selectForTask(pt, t)
+	return sel, err
+}
+
+// selectForTask is the provider decision shared by live calls and configuration
+// reads. Keeping the decision separate from database loading also lets the
+// task-local routing be exercised with in-memory profiles.
+func (r *taskLLMRuntime) selectForTask(pt *db.Task, t *Task) (taskLLMSelection, agent.Config, error) {
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
+	if id, configured := pt.AgentLLMProfileIDs[r.agentKey]; configured {
+		if id <= 0 {
+			return sel, agent.Config{}, fmt.Errorf("task %s %s LLM profile #%d is invalid", r.taskID, r.agentKey, id)
+		}
+		prov, cfg, ok := r.s.providerForProfile(id)
+		if !ok {
+			return sel, agent.Config{}, fmt.Errorf("task %s %s LLM profile #%d is missing or invalid", r.taskID, r.agentKey, id)
+		}
+		sel.provider, sel.retry = r.s.poolForBinding(id, prov, cfg), cfg.Retry
+		return sel, cfg, nil
+	}
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
-		return sel, nil
+		return sel, cfg, nil
 	}
 	if len(pt.LLMProfileIDs) > 0 {
 		if pt.ActiveLLMProfileID == nil {
-			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
+			return sel, agent.Config{}, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
-			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
+			return sel, agent.Config{}, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
 		sel.provider, sel.retry = prov, cfg.Retry
-		return sel, nil
+		return sel, cfg, nil
 	}
 	prov, cfg, ok := r.s.globalProvider()
 	if !ok {
-		return sel, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
+		return sel, agent.Config{}, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
 	sel.provider, sel.retry = prov, cfg.Retry
-	return sel, nil
+	return sel, cfg, nil
 }
 
 // activeCfg resolves the task's currently-active LLM config, mirroring current()'s
-// source precedence (agent binding → active chain profile → global). Read-only and
+// source precedence (task role override → agent binding → active chain profile
+// → global). Read-only and
 // best-effort: ok=false when nothing resolves, leaving the per-setting fallback to
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
@@ -160,18 +181,12 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		return cfg, true
-	}
-	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
-			return cfg, true
-		}
-	}
-	if _, cfg, ok := r.s.globalProvider(); ok {
-		return cfg, true
-	}
-	return agent.Config{}, false
+	return r.activeCfgForTask(pt)
+}
+
+func (r *taskLLMRuntime) activeCfgForTask(pt *db.Task) (agent.Config, bool) {
+	_, cfg, err := r.selectForTask(pt, nil)
+	return cfg, err == nil
 }
 
 // nonStreaming reports whether the task's currently-active LLM source is set to
@@ -454,12 +469,20 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		return cfg.CompactionWindow()
-	}
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return (agent.Config{}).CompactionWindow()
+	}
+	if pt, err := r.s.m.pg.GetTask(taskNum); err == nil && pt != nil {
+		if id, configured := pt.AgentLLMProfileIDs[r.agentKey]; configured {
+			if _, cfg, ok := r.s.providerForProfile(id); ok {
+				return cfg.CompactionWindow()
+			}
+			return (agent.Config{}).CompactionWindow()
+		}
+	}
+	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+		return cfg.CompactionWindow()
 	}
 	chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
 	if err != nil {
@@ -486,10 +509,10 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 	return minimum
 }
 
-// agentBindingProvider resolves the profile a role is explicitly bound to
-// (agents.llm_profile_id) — the highest-precedence level for task agents. ok=false
-// when the role has no binding or the bound profile no longer builds, so callers
-// fall through to the task chain. A bound profile stays exclusive unless
+// agentBindingProvider resolves the profile a role is globally bound to
+// (agents.llm_profile_id), after any task-local override. ok=false when the role
+// has no binding or the bound profile no longer builds, so callers fall through
+// to the task chain. A bound profile stays exclusive unless
 // llm_pool_bind_fallback is on, which is what poolForBinding encodes.
 func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Config, bool) {
 	id := s.effectiveProfileForAgent(agentKey, nil)
@@ -516,9 +539,9 @@ func (s *Server) globalProvider() (llm.Provider, agent.Config, bool) {
 }
 
 // taskRuntimeAvailable reports whether every listed role can resolve a provider
-// under the runtime precedence in current(): the role's own binding first, then
-// the task chain, then global. An exhausted chain is a hard stop for unbound
-// roles rather than a silent fall through to global — same as current().
+// under the runtime precedence in current(): task override, role binding, task
+// chain, then global. An invalid override or exhausted chain is a hard stop for
+// the affected role rather than a silent fall through to another model.
 func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	if t == nil || len(agentKeys) == 0 {
 		return false
@@ -533,6 +556,12 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 		_, _, unboundReady = s.globalProvider()
 	}
 	for _, key := range agentKeys {
+		if id, configured := state.AgentProfileIDs[key]; configured {
+			if _, _, ok := s.providerForProfile(id); !ok {
+				return false
+			}
+			continue
+		}
 		if _, _, ok := s.agentBindingProvider(key); ok {
 			continue
 		}
@@ -611,6 +640,7 @@ func (s *Server) syncTaskLLMState(pt *db.Task) {
 	s.m.mu.Lock()
 	if task := s.m.tasks[id]; task != nil {
 		task.setLLMState(pt.LLMProfileID, pt.ActiveLLMProfileID, pt.LLMProfileIDs, pt.LLMChainRevision, pt.LLMFailoverState, pt.LLMFailoverReason)
+		task.setAgentLLMProfiles(pt.AgentLLMProfileIDs, pt.AgentLLMRevision)
 	}
 	s.m.mu.Unlock()
 }

@@ -42,18 +42,20 @@ type Task struct {
 	// QueuedAt is an internal Unix-nanosecond ordering key. It is deliberately
 	// finer than CreatedAt so several tasks enqueued in the same second retain
 	// their real FIFO order.
-	QueuedAt           int64   `json:"queued_at,omitempty"`
-	QueueMode          string  `json:"queue_mode,omitempty"`
-	ParentRef          string  `json:"parent_ref,omitempty"`     // 父任务 id(编排 spawn 记录)
-	LLMProfileID       *int64  `json:"llm_profile_id,omitempty"` // 指定运行本任务 planner/worker 的 LLM 配置;nil=用全局激活配置
-	LLMProfileIDs      []int64 `json:"llm_profile_ids,omitempty"`
-	ActiveLLMProfileID *int64  `json:"active_llm_profile_id,omitempty"`
-	LLMChainRevision   int64   `json:"-"`
-	LLMFailoverState   string  `json:"llm_failover_state,omitempty"`
-	LLMFailoverReason  string  `json:"llm_failover_reason,omitempty"`
-	SourceTaskIDs      []int64 `json:"source_task_ids,omitempty"`
-	CompanyIDs         []int64 `json:"company_ids,omitempty"`
-	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
+	QueuedAt           int64            `json:"queued_at,omitempty"`
+	QueueMode          string           `json:"queue_mode,omitempty"`
+	ParentRef          string           `json:"parent_ref,omitempty"`     // 父任务 id(编排 spawn 记录)
+	LLMProfileID       *int64           `json:"llm_profile_id,omitempty"` // 任务配置链当前项的兼容字段
+	LLMProfileIDs      []int64          `json:"llm_profile_ids,omitempty"`
+	AgentLLMProfileIDs map[string]int64 `json:"agent_llm_profile_ids,omitempty"`
+	AgentLLMRevision   int64            `json:"-"`
+	ActiveLLMProfileID *int64           `json:"active_llm_profile_id,omitempty"`
+	LLMChainRevision   int64            `json:"-"`
+	LLMFailoverState   string           `json:"llm_failover_state,omitempty"`
+	LLMFailoverReason  string           `json:"llm_failover_reason,omitempty"`
+	SourceTaskIDs      []int64          `json:"source_task_ids,omitempty"`
+	CompanyIDs         []int64          `json:"company_ids,omitempty"`
+	Status             string           `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
@@ -147,12 +149,14 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 }
 
 type taskLLMState struct {
-	ProfileID      *int64
-	ProfileIDs     []int64
-	ActiveID       *int64
-	ChainRevision  int64
-	FailoverState  string
-	FailoverReason string
+	ProfileID       *int64
+	ProfileIDs      []int64
+	AgentProfileIDs map[string]int64
+	AgentRevision   int64
+	ActiveID        *int64
+	ChainRevision   int64
+	FailoverState   string
+	FailoverReason  string
 }
 
 func cloneInt64Ptr(value *int64) *int64 {
@@ -163,17 +167,38 @@ func cloneInt64Ptr(value *int64) *int64 {
 	return &copy
 }
 
+func cloneAgentLLMProfileIDs(ids map[string]int64) map[string]int64 {
+	copy := make(map[string]int64, len(ids))
+	for key, id := range ids {
+		copy[key] = id
+	}
+	return copy
+}
+
 func (t *Task) llmStateSnapshot() taskLLMState {
 	t.llmMu.RLock()
 	defer t.llmMu.RUnlock()
 	return taskLLMState{
-		ProfileID:      cloneInt64Ptr(t.LLMProfileID),
-		ProfileIDs:     append(make([]int64, 0, len(t.LLMProfileIDs)), t.LLMProfileIDs...),
-		ActiveID:       cloneInt64Ptr(t.ActiveLLMProfileID),
-		ChainRevision:  t.LLMChainRevision,
-		FailoverState:  t.LLMFailoverState,
-		FailoverReason: t.LLMFailoverReason,
+		ProfileID:       cloneInt64Ptr(t.LLMProfileID),
+		ProfileIDs:      append(make([]int64, 0, len(t.LLMProfileIDs)), t.LLMProfileIDs...),
+		AgentProfileIDs: cloneAgentLLMProfileIDs(t.AgentLLMProfileIDs),
+		AgentRevision:   t.AgentLLMRevision,
+		ActiveID:        cloneInt64Ptr(t.ActiveLLMProfileID),
+		ChainRevision:   t.LLMChainRevision,
+		FailoverState:   t.LLMFailoverState,
+		FailoverReason:  t.LLMFailoverReason,
 	}
+}
+
+func (t *Task) setAgentLLMProfiles(ids map[string]int64, revision int64) bool {
+	t.llmMu.Lock()
+	defer t.llmMu.Unlock()
+	if revision < t.AgentLLMRevision {
+		return false
+	}
+	t.AgentLLMProfileIDs = cloneAgentLLMProfileIDs(ids)
+	t.AgentLLMRevision = revision
+	return true
 }
 
 func (t *Task) setLLMState(profileID, activeID *int64, profileIDs []int64, revision int64, state, reason string) bool {
@@ -839,8 +864,10 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompletedAt: unixOrZero(pt.CompletedAt), Status: pt.Status, ParentRef: pt.ParentRef,
 		LLMProfileID:  pt.LLMProfileID,
 		LLMProfileIDs: append([]int64(nil), pt.LLMProfileIDs...), ActiveLLMProfileID: pt.ActiveLLMProfileID,
-		LLMChainRevision: pt.LLMChainRevision,
-		LLMFailoverState: pt.LLMFailoverState, LLMFailoverReason: pt.LLMFailoverReason,
+		AgentLLMProfileIDs: cloneAgentLLMProfileIDs(pt.AgentLLMProfileIDs),
+		AgentLLMRevision:   pt.AgentLLMRevision,
+		LLMChainRevision:   pt.LLMChainRevision,
+		LLMFailoverState:   pt.LLMFailoverState, LLMFailoverReason: pt.LLMFailoverReason,
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
@@ -1079,6 +1106,27 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 		return reopened, nil
 	}
 	return 0, nil
+}
+
+func (m *Manager) ReplaceTaskAgentLLMProfiles(id string, ids map[string]int64) (map[string]int64, error) {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("invalid task id %q", id)
+	}
+	if err := m.pg.ReplaceTaskAgentLLMProfiles(n, ids); err != nil {
+		return nil, err
+	}
+	profiles, revision, err := m.pg.TaskAgentLLMProfiles(n)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	task := m.tasks[id]
+	m.mu.RUnlock()
+	if task != nil {
+		task.setAgentLLMProfiles(profiles, revision)
+	}
+	return profiles, nil
 }
 
 // LoadExisting rebuilds in-memory task handles from the PG task registry.

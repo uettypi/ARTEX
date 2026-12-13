@@ -42,11 +42,19 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 }
 
 // resolveTaskRoleLLM mirrors taskLLMRuntime.current without creating a provider:
-// role Agent binding -> explicit task chain -> active/global environment config.
+// task role override -> Agent binding -> explicit task chain -> global config.
 // Database failures are returned rather than represented as an unavailable model.
 func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return taskLLMResolution{}, fmt.Errorf("database unavailable")
+	}
+	state := t.llmStateSnapshot()
+	if id, configured := state.AgentProfileIDs[agentKey]; configured {
+		p, err := s.m.pg.ProfileByID(id)
+		if err != nil {
+			return taskLLMResolution{}, fmt.Errorf("load task agent LLM profile: %w", err)
+		}
+		return s.resolutionFromProfile(p, "task_agent"), nil
 	}
 	a, err := s.m.pg.GetAgentByKey(agentKey)
 	if err != nil {
@@ -64,7 +72,6 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 			}
 		}
 	}
-	state := t.llmStateSnapshot()
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID == nil {
 			return taskLLMResolution{Source: "task_chain", Reason: "任务 LLM 配置链额度已耗尽"}, nil
@@ -111,6 +118,7 @@ func (s *Server) taskLLMResolutionHandler(w http.ResponseWriter, r *http.Request
 		"mainagent": "mainagent",
 		"planner":   "planner",
 		"worker":    "worker",
+		"goals":     "goals",
 	} {
 		resolved, err := s.resolveTaskRoleLLM(t, agentKey)
 		if err != nil {

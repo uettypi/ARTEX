@@ -23,6 +23,8 @@ import type {
   IntentAsset,
   ScopeRow,
   Task,
+  TaskAgentKey,
+  TaskAgentLLMProfileIDs,
   TaskArchive,
   TaskAssetMutation,
   TaskAssetScopeMutation,
@@ -815,9 +817,25 @@ function mockProfileResolution(profileID: number | undefined, source: TaskLLMRes
   };
 }
 
-// Mirrors the backend precedence in server/task_resolution.go:
-// Agent 绑定 → 任务 LLM 配置链 → 全局配置 → 环境配置。
-function mockRoleResolution(task: Task, agentKey: "mainagent" | "planner" | "worker"): TaskLLMResolution {
+function mockAgentLLMProfileIDs(input: unknown): TaskAgentLLMProfileIDs {
+  if (input === undefined || input === null) return {};
+  if (typeof input !== "object" || Array.isArray(input)) throw new Error("各 Agent 模型配置格式无效");
+  const result: TaskAgentLLMProfileIDs = {};
+  const allowed = new Set<TaskAgentKey>(["mainagent", "planner", "worker", "goals"]);
+  for (const [key, value] of Object.entries(input)) {
+    if (!allowed.has(key as TaskAgentKey)) throw new Error(`未知 Agent：${key}`);
+    if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) throw new Error(`Agent ${key} 的模型配置无效`);
+    const profile = D.llmProfiles.find((candidate) => Number(candidate.id) === value);
+    if (!profile || !profile.api_key_hint) throw new Error(`LLM 配置 #${value} 不存在或未设置 API Key`);
+    result[key as TaskAgentKey] = value;
+  }
+  return result;
+}
+
+// Task role overrides take precedence. Unset roles keep the existing routing.
+function mockRoleResolution(task: Task, agentKey: TaskAgentKey): TaskLLMResolution {
+  const roleProfileID = task.agent_llm_profile_ids?.[agentKey];
+  if (roleProfileID) return mockProfileResolution(roleProfileID, "task_agent");
   const agent = D.agents.find((item) => item.key === agentKey);
   if (agent?.llm_profile_id) {
     const bound = mockProfileResolution(agent.llm_profile_id, "agent_binding");
@@ -1171,6 +1189,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const id = `t-new-${suffix}`;
     const now = new Date();
     const profileIDs = [...((b.llm_profile_ids as number[] | undefined) ?? [])];
+    const agentLLMProfileIDs = mockAgentLLMProfileIDs(b.agent_llm_profile_ids);
     const sourceTaskIDs = [...((b.source_task_ids as string[] | undefined) ?? [])];
     const companyIDs = [...new Set((b.company_ids as number[] | undefined) ?? [])];
     if (companyIDs.some((companyID) => !mockCompanies.some((company) => company.id === companyID))) {
@@ -1200,6 +1219,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       tokens: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
       llm_profile_id: profileIDs[0],
       llm_profile_ids: profileIDs,
+      agent_llm_profile_ids: agentLLMProfileIDs,
       active_llm_profile_id: profileIDs[0],
       llm_failover_state: profileIDs.length ? "ready" : "default",
       source_task_ids: sourceTaskIDs,
@@ -1435,6 +1455,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       reopened_intents: 0,
     };
   }
+  if (seg[0] === "tasks" && seg[2] === "agent-llm" && seg.length === 3 && m === "PUT") {
+    const target = mockTasks.find((item) => item.id === seg[1]);
+    if (!target) throw new Error("任务不存在");
+    const ids = mockAgentLLMProfileIDs(b.agent_llm_profile_ids);
+    target.agent_llm_profile_ids = ids;
+    return { agent_llm_profile_ids: ids, reopened_intents: 0 };
+  }
   if (seg[0] === "tasks" && seg[2] === "llm" && seg[3] === "resolution" && m === "GET") {
     const task = mockTasks.find((item) => item.id === seg[1]);
     if (!task) throw new Error("任务不存在");
@@ -1442,6 +1469,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       mainagent: mockRoleResolution(task, "mainagent"),
       planner: mockRoleResolution(task, "planner"),
       worker: mockRoleResolution(task, "worker"),
+      goals: mockRoleResolution(task, "goals"),
     };
   }
   if (path === "/tasks/control/batch" && m === "POST") {

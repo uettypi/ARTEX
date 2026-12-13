@@ -62,6 +62,12 @@ func (d *DB) hydrateTaskContext(t *Task) error {
 		return err
 	}
 	t.CompanyIDs = companies
+	profiles, agentRevision, err := d.TaskAgentLLMProfiles(t.ID)
+	if err != nil {
+		return err
+	}
+	t.AgentLLMProfileIDs = profiles
+	t.AgentLLMRevision = agentRevision
 	applyTaskLLMContext(t, legacyProfileID, activeProfileID, revision, chain)
 	return nil
 }
@@ -110,11 +116,13 @@ type taskBatchContext struct {
 	chain           []TaskLLMProfile
 	sourceIDs       []int64
 	companyIDs      []int64
+	agentProfiles   map[string]int64
+	agentRevision   int64
 }
 
-// hydrateTasksContext loads every task's LLM chain, source tasks, and company
-// scopes with three bulk queries. ListTasks used to issue these queries once per
-// task, making startup and task-list hydration grow as 3N+1 database round trips.
+// hydrateTasksContext loads every task's LLM chain, source tasks, company
+// scopes, and role model choices with four bulk queries instead of per-task
+// queries.
 func (d *DB) hydrateTasksContext(tasks []*Task) error {
 	if len(tasks) == 0 {
 		return nil
@@ -238,10 +246,45 @@ ORDER BY task_id, id`, ids)
 	}
 	rows.Close()
 
+	rows, err = d.Query(`
+SELECT t.id, t.agent_llm_revision, p.agent_key, p.profile_id
+FROM tasks t
+LEFT JOIN task_agent_llm_profiles p ON p.task_id=t.id
+WHERE t.id=ANY($1::bigint[])`, ids)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var taskID, revision int64
+		var profileID sql.NullInt64
+		var agentKey sql.NullString
+		if err := rows.Scan(&taskID, &revision, &agentKey, &profileID); err != nil {
+			rows.Close()
+			return err
+		}
+		if context := contexts[taskID]; context != nil {
+			context.agentRevision = revision
+			if !agentKey.Valid || !profileID.Valid {
+				continue
+			}
+			if context.agentProfiles == nil {
+				context.agentProfiles = make(map[string]int64)
+			}
+			context.agentProfiles[agentKey.String] = profileID.Int64
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	for id, context := range contexts {
 		task := byID[id]
 		task.SourceTaskIDs = context.sourceIDs
 		task.CompanyIDs = context.companyIDs
+		task.AgentLLMProfileIDs = cloneTaskAgentLLMProfileIDs(context.agentProfiles)
+		task.AgentLLMRevision = context.agentRevision
 		applyTaskLLMContext(
 			task,
 			context.legacyProfileID,
@@ -251,6 +294,31 @@ ORDER BY task_id, id`, ids)
 		)
 	}
 	return nil
+}
+
+func (d *DB) TaskAgentLLMProfiles(taskID int64) (map[string]int64, int64, error) {
+	rows, err := d.Query(`
+SELECT t.agent_llm_revision, p.agent_key, p.profile_id
+FROM tasks t
+LEFT JOIN task_agent_llm_profiles p ON p.task_id=t.id
+WHERE t.id=$1`, taskID)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	profiles := make(map[string]int64)
+	var revision int64
+	for rows.Next() {
+		var key sql.NullString
+		var id sql.NullInt64
+		if err := rows.Scan(&revision, &key, &id); err != nil {
+			return nil, 0, err
+		}
+		if key.Valid && id.Valid {
+			profiles[key.String] = id.Int64
+		}
+	}
+	return profiles, revision, rows.Err()
 }
 
 // taskLLMContext reads the compatibility profile, current cursor, and ordered

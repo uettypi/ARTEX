@@ -28,16 +28,18 @@ type Task struct {
 	LLMProfileID  *int64     `json:"llm_profile_id,omitempty"`
 	// Task-level ordered LLM chain. LLMProfileID remains the compatibility alias
 	// for ActiveLLMProfileID while older API clients still send one profile id.
-	LLMProfileIDs      []int64    `json:"llm_profile_ids,omitempty"`
-	ActiveLLMProfileID *int64     `json:"active_llm_profile_id,omitempty"`
-	LLMChainRevision   int64      `json:"-"`
-	LLMFailoverState   string     `json:"llm_failover_state,omitempty"`
-	LLMFailoverReason  string     `json:"llm_failover_reason,omitempty"`
-	SourceTaskIDs      []int64    `json:"source_task_ids,omitempty"`
-	CompanyIDs         []int64    `json:"company_ids,omitempty"`
-	ParentRef          string     `json:"parent_ref,omitempty"` // 父任务 id(编排 spawn 记录;空=顶层)
-	CreatedAt          time.Time  `json:"created_at"`
-	CompletedAt        *time.Time `json:"completed_at,omitempty"` // 进入终态(done/failed/timeout)的时刻;非终态为 nil
+	LLMProfileIDs      []int64          `json:"llm_profile_ids,omitempty"`
+	AgentLLMProfileIDs map[string]int64 `json:"agent_llm_profile_ids,omitempty"`
+	AgentLLMRevision   int64            `json:"-"`
+	ActiveLLMProfileID *int64           `json:"active_llm_profile_id,omitempty"`
+	LLMChainRevision   int64            `json:"-"`
+	LLMFailoverState   string           `json:"llm_failover_state,omitempty"`
+	LLMFailoverReason  string           `json:"llm_failover_reason,omitempty"`
+	SourceTaskIDs      []int64          `json:"source_task_ids,omitempty"`
+	CompanyIDs         []int64          `json:"company_ids,omitempty"`
+	ParentRef          string           `json:"parent_ref,omitempty"` // 父任务 id(编排 spawn 记录;空=顶层)
+	CreatedAt          time.Time        `json:"created_at"`
+	CompletedAt        *time.Time       `json:"completed_at,omitempty"` // 进入终态(done/failed/timeout)的时刻;非终态为 nil
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。
 	TimeoutSeconds int        `json:"timeout_seconds"`        // 0=不限时
 	FirstRunAt     *time.Time `json:"first_run_at,omitempty"` // 首次真正开始运行的时刻(非 created_at);nil=尚未运行
@@ -149,6 +151,7 @@ type TaskCreateOptions struct {
 	SourceTaskIDs        []int64
 	CompanyIDs           []int64
 	LLMProfileIDs        []int64
+	AgentLLMProfileIDs   map[string]int64
 	TimeoutSeconds       int
 	PlanHeartbeatSeconds int
 	// CoverageEnabled 是「资产覆盖度功能」开关;nil=默认开(true)，让不关心该开关的创建
@@ -219,10 +222,11 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		Name: opts.Name, CategoryID: opts.CategoryID, CategoryName: categoryName,
 		Description: description, Goal: goal, ExplorationID: expID,
 		LLMProfileID: active, ActiveLLMProfileID: active,
-		LLMProfileIDs:  append([]int64(nil), opts.LLMProfileIDs...),
-		SourceTaskIDs:  append([]int64(nil), opts.SourceTaskIDs...),
-		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
-		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
+		LLMProfileIDs:      append([]int64(nil), opts.LLMProfileIDs...),
+		AgentLLMProfileIDs: cloneTaskAgentLLMProfileIDs(opts.AgentLLMProfileIDs),
+		SourceTaskIDs:      append([]int64(nil), opts.SourceTaskIDs...),
+		CompanyIDs:         append([]int64(nil), opts.CompanyIDs...),
+		TimeoutSeconds:     opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled,
 	}
 	if err := tx.QueryRow(`
@@ -238,6 +242,9 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		return nil, err
 	}
 	if err := insertTaskLLMProfiles(tx, t.ID, opts.LLMProfileIDs); err != nil {
+		return nil, err
+	}
+	if err := insertTaskAgentLLMProfiles(tx, t.ID, opts.AgentLLMProfileIDs); err != nil {
 		return nil, err
 	}
 	if err := insertTaskInterceptRules(tx, t.ID, opts.InterceptRules); err != nil {
@@ -340,6 +347,67 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 		}
 	}
 	return nil
+}
+
+func cloneTaskAgentLLMProfileIDs(ids map[string]int64) map[string]int64 {
+	copy := make(map[string]int64, len(ids))
+	for key, id := range ids {
+		copy[key] = id
+	}
+	return copy
+}
+
+func validTaskAgentKey(key string) bool {
+	switch key {
+	case "mainagent", "planner", "worker", "goals":
+		return true
+	default:
+		return false
+	}
+}
+
+func insertTaskAgentLLMProfiles(tx *sql.Tx, taskID int64, ids map[string]int64) error {
+	for key, id := range ids {
+		if !validTaskAgentKey(key) || id <= 0 {
+			return fmt.Errorf("invalid task agent LLM profile %q: %d", key, id)
+		}
+		if err := lockLLMProfileForReference(tx, &id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO task_agent_llm_profiles(task_id,agent_key,profile_id) VALUES ($1,$2,$3)`, taskID, key, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ReplaceTaskAgentLLMProfiles replaces all role-specific choices atomically.
+// A missing role resumes the normal agent binding, task chain, and global order.
+func (d *DB) ReplaceTaskAgentLLMProfiles(taskID int64, ids map[string]int64) error {
+	for key, id := range ids {
+		if !validTaskAgentKey(key) || id <= 0 {
+			return fmt.Errorf("invalid task agent LLM profile %q: %d", key, id)
+		}
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var lockedID int64
+	if err := tx.QueryRow(`SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL FOR UPDATE`, taskID).Scan(&lockedID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_agent_llm_profiles WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if err := insertTaskAgentLLMProfiles(tx, taskID, ids); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET agent_llm_revision=agent_llm_revision+1 WHERE id=$1`, taskID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 const taskCols = `id, COALESCE(name,''), category_id,

@@ -237,6 +237,10 @@ WHERE t.llm_profile_id=$1
        SELECT 1 FROM task_llm_profiles x
        WHERE x.task_id=t.id AND x.profile_id=$1
    )
+   OR EXISTS (
+       SELECT 1 FROM task_agent_llm_profiles x
+       WHERE x.task_id=t.id AND x.profile_id=$1
+   )
 ORDER BY t.id
 FOR UPDATE OF t`, id)
 	if err != nil {
@@ -287,6 +291,10 @@ WHERE t.llm_profile_id=$1
        SELECT 1 FROM task_llm_profiles x
        WHERE x.task_id=t.id AND x.profile_id=$1
    )
+   OR EXISTS (
+       SELECT 1 FROM task_agent_llm_profiles x
+       WHERE x.task_id=t.id AND x.profile_id=$1
+   )
 	UNION ALL
 	SELECT 'agent', a.id FROM agents a WHERE a.llm_profile_id=$1
 	UNION ALL
@@ -324,6 +332,13 @@ ORDER BY ref_kind, ref_id`, id)
 		return false, err
 	}
 	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	// Deleting a profile cascades its task-role overrides. Advance their revision
+	// while the affected task rows are locked so stale runtime reads cannot put
+	// the removed binding back into an in-memory task snapshot.
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET agent_llm_revision=agent_llm_revision+1
+WHERE id IN (SELECT task_id FROM task_agent_llm_profiles WHERE profile_id=$1)`, id); err != nil {
 		return false, err
 	}
 
@@ -815,7 +830,7 @@ type MCPServer struct {
 	Env       json.RawMessage `json:"env"`
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
+	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 
