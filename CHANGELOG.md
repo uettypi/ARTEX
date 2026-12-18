@@ -2,7 +2,13 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+0.3.15 及更早版本的记录来自原项目 `Autumn-27/ARTEX`，此后的变更由 `uettypi/ARTEX` 独立维护。
+
 ## [Unreleased]
+
+### 本仓库新增
+
+- 2026-12-13 · **任务内按 Agent 配置模型**。在同一任务中可以为不同 Agent 分别指定模型，未单独指定的 Agent 沿用原有配置。见 [`246910a2`](https://github.com/uettypi/ARTEX/commit/246910a2cc2982f3e5040b5dc1ead35a6c7995d2)。
 
 ## [0.3.15] - 2026-10-07
 
@@ -886,7 +892,8 @@
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)
 
-[Unreleased]: https://github.com/Autumn-27/ARTEX/compare/v0.3.10...HEAD
+[Unreleased]: https://github.com/uettypi/ARTEX/compare/5c0dbd4bec940f3c0faf20705a56d879b57d3dfe...main
+[0.3.15]: https://github.com/uettypi/ARTEX/tree/e6ec56999175509551a1e43a3ee3b053d0941bd9
 [0.3.10]: https://github.com/Autumn-27/ARTEX/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/Autumn-27/ARTEX/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/Autumn-27/ARTEX/compare/v0.3.7...v0.3.8

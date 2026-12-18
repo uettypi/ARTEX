@@ -4,18 +4,22 @@
 
 AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 
-
-🌐 **在线 Demo**： [https://artex-demo.vercel.app/](https://artex-demo.vercel.app/)
-
-📦 **该仓库为ARTEX最后一个版本纯源码备份，docker部署源失效自行让AI本地构建即可**
+**uettypi/ARTEX 独立维护版** · [原版在线 Demo](https://artex-demo.vercel.app/) · [更新日志](CHANGELOG.md)
 
 </div>
+
+## 版本说明
+
+- **原版 ARTEX 0.3.15**（`Autumn-27/ARTEX`）已支持为 Agent 全局绑定模型，也支持为整个任务设置模型配置链。
+- **本仓库**（`uettypi/ARTEX`）新增[在同一任务内为不同 Agent 分别指定模型](https://github.com/uettypi/ARTEX/commit/246910a2cc2982f3e5040b5dc1ead35a6c7995d2)的功能。未单独指定模型的 Agent 沿用原有配置。
+
+本仓库最初用于保存 [原版 0.3.15 的源码快照](https://github.com/uettypi/ARTEX/tree/e6ec56999175509551a1e43a3ee3b053d0941bd9)，详见 [mhtsec 当时的备份说明](https://github.com/uettypi/ARTEX/commit/5c0dbd4bec940f3c0faf20705a56d879b57d3dfe)。自 2026-12-13 起，uettypi 在此基础上独立开发。
 
 ---
 
 ## 截图预览
 
-> 完整交互见[在线 Demo](https://artex-demo.vercel.app/)。
+> 以下截图和在线 Demo 来自原版，可能未展示本仓库新增的功能。
 
 | 仪表盘（总览 / Token 消耗 / 活动流） | 任务列表 |
 | :---: | :---: |
@@ -65,6 +69,8 @@ AI 自主渗透测试系统（Go 后端 + Next.js 前端）
 ---
 
 ## 安装
+
+> 本节沿用**原版安装说明**。示例中的 `Autumn-27/ARTEX` 仓库、Releases 和 `autumn27/artex` 镜像均来自原项目，部分链接可能已失效。本仓库的后续改动见 [main 分支](https://github.com/uettypi/ARTEX/tree/main)。
 
 > 依赖数据库 **PostgreSQL**；探索需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。
 
@@ -143,6 +149,8 @@ ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 ---
 
 ## 更新升级
+
+> 页面一键更新和下文的 Releases 链接指向**原项目**，Docker Compose 默认使用原版镜像。通过这些渠道更新可能覆盖本仓库的独立改动。
 
 > 升级只换程序、不动数据：Postgres 数据卷 `pgdata`、`./data`（jwt.key / SQLite 等）、`./skills` 都会保留。**数据库迁移无需手动执行**——`artex` 每次启动会幂等重跑 `schema.sql`（含 `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`），即“重启即迁移”。升级前仍建议先备份 `./data` 与数据库。
 
@@ -452,7 +460,7 @@ flowchart TB
 
 ---
 
-## 交流群
+## 原版交流群
 
 扫码关注微信公众号 **SecSentry**，在公众号后台私信即可入群交流。
 
